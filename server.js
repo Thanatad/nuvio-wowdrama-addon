@@ -1,12 +1,13 @@
 import "dotenv/config";
 import express from "express";
 import { manifest } from "./lib/manifest.js";
-import { catalog, seriesPage, getPlayerUrl } from "./lib/wow.js";
+import { CATALOGS, catalog, seriesPage, getPlayerUrl } from "./lib/wow.js";
 import { resolveEmbed } from "./lib/resolver.js";
 import { request } from "./lib/http.js";
 import { idToSlug, splitVideoId } from "./lib/ids.js";
 import { rewritePlaylist } from "./lib/hls.js";
 import { normalizeSegment } from "./lib/segment.js";
+import { createCache } from "./lib/cache.js";
 
 const app = express();
 app.set("trust proxy", true);
@@ -24,45 +25,40 @@ const PORT = Number(process.env.PORT || 3000) || 3000;
 const PUBLIC_URL = (process.env.PUBLIC_URL || "").replace(/\/+$/, "");
 const PROXY_SEGMENTS = process.env.PROXY_SEGMENTS === "1";
 
+function envMs(name, fallback) {
+  const parsed = Number(process.env[name]);
+  return Number.isFinite(parsed) && parsed >= 0
+    ? Math.floor(parsed)
+    : fallback;
+}
+
 const parsedCacheMax = Number(process.env.CACHE_MAX || 500);
 const CACHE_MAX =
   Number.isFinite(parsedCacheMax) && parsedCacheMax > 0
     ? Math.floor(parsedCacheMax)
     : 500;
 
-const cache = new Map();
+// wow-drama.com is not cached by Cloudflare (`cf-cache-status: DYNAMIC`) and
+// regularly takes 5-25 seconds per page. Catalog and series entries stay
+// fresh for a while, and stale entries are served instantly while a
+// background refresh runs, so Nuvio never waits on a slow origin.
+const CACHE_TTL_MS = envMs("CACHE_TTL_MS", 10 * 60 * 1000);
+const CACHE_STALE_MS = envMs("CACHE_STALE_MS", 7 * 24 * 60 * 60 * 1000);
+const WARM_INTERVAL_MS = envMs("WARM_INTERVAL_MS", 5 * 60 * 1000);
+const STREAM_TTL_MS = 60 * 1000;
+const STREAM_STALE_MS = 5 * 60 * 1000;
 
-function pruneCache() {
-  const now = Date.now();
-  for (const [key, hit] of cache) {
-    if (hit.expires <= now) cache.delete(key);
-  }
-  while (cache.size > CACHE_MAX) {
-    const oldest = cache.keys().next().value;
-    if (oldest === undefined) break;
-    cache.delete(oldest);
-  }
-}
+const cache = createCache({ max: CACHE_MAX });
 
-function cached(key, ttlMs, fn) {
-  const now = Date.now();
-  const hit = cache.get(key);
-  if (hit && hit.expires > now) {
-    // Refresh the LRU position so frequently used entries survive longer.
-    cache.delete(key);
-    cache.set(key, hit);
-    return hit.value;
-  }
-  if (hit) cache.delete(key);
+const catalogKey = (catalogId, skip, search) =>
+  `catalog:${catalogId}:${skip}:${search}`;
 
-  const value = Promise.resolve().then(fn);
-  cache.set(key, { expires: now + ttlMs, value });
-  if (cache.size > CACHE_MAX) pruneCache();
-  value.catch(() => {
-    // Only drop this entry if it has not been replaced by a newer request.
-    if (cache.get(key)?.value === value) cache.delete(key);
+function getCatalog(catalogId, skip, search) {
+  return cache.get(catalogKey(catalogId, skip, search), {
+    ttl: CACHE_TTL_MS,
+    staleTtl: CACHE_STALE_MS,
+    loader: () => catalog({ catalogId, skip, search }),
   });
-  return value;
 }
 
 const b64e = (value) => Buffer.from(String(value), "utf8").toString("base64url");
@@ -108,7 +104,11 @@ function parseExtra(extra) {
 }
 
 function getSeries(slug) {
-  return cached(`page:${slug}`, 5 * 60 * 1000, () => seriesPage(slug));
+  return cache.get(`page:${slug}`, {
+    ttl: CACHE_TTL_MS,
+    staleTtl: CACHE_STALE_MS,
+    loader: () => seriesPage(slug),
+  });
 }
 
 async function getPlayerUrlWithRetry(slug, epId, serverIdx) {
@@ -146,12 +146,9 @@ async function catalogHandler(req, res) {
     const search = String(extra.search ?? req.query.search ?? "").trim();
     const catalogId = req.params.id;
 
-    const metas = await cached(
-      `catalog:${catalogId}:${skip}:${search}`,
-      5 * 60 * 1000,
-      () => catalog({ catalogId, skip, search }),
-    );
+    const metas = await getCatalog(catalogId, skip, search);
 
+    res.set("Cache-Control", "public, max-age=60");
     res.json({ metas });
   } catch (error) {
     console.error("catalog error:", error.message);
@@ -169,6 +166,7 @@ async function metaHandler(req, res) {
     if (!slug) return res.status(404).json({ meta: null });
 
     const page = await getSeries(slug);
+    res.set("Cache-Control", "public, max-age=300");
     res.json({ meta: page.meta });
   } catch (error) {
     console.error("meta error:", error.message);
@@ -203,79 +201,85 @@ async function streamHandler(req, res) {
     const showVersion = epIds.length > 1;
     const self = baseUrl(req);
 
-    const streams = await cached(
+    const streams = await cache.get(
       `stream:${id}:${self}`,
-      60 * 1000,
-      async () => {
-        const page = await getSeries(slug);
-        if (!page.nonce) throw new Error("player nonce not found");
+      {
+        ttl: STREAM_TTL_MS,
+        staleTtl: STREAM_STALE_MS,
+        // Playback tokens expire, so never serve an expired stream URL.
+        serveStaleOnError: false,
+        loader: async () => {
+          const page = await getSeries(slug);
+          if (!page.nonce) throw new Error("player nonce not found");
 
-        // Keep the dubbed version first when a series has both versions.
-        const orderedEpIds = [...epIds].sort(
-          (a, b) =>
-            versionRank(page.epLabels?.[a]) -
-            versionRank(page.epLabels?.[b]),
-        );
+          // Keep the dubbed version first when a series has both versions.
+          const orderedEpIds = [...epIds].sort(
+            (a, b) =>
+              versionRank(page.epLabels?.[a]) -
+              versionRank(page.epLabels?.[b]),
+          );
 
-        // Only the main player is shown. The HD endpoint is still tried as
-        // a fallback when the main one fails, so episodes that exist only
-        // there can still play.
-        const settled = await Promise.allSettled(
-          orderedEpIds.map(async (oneEpId) => {
-            let lastError;
-            for (const serverIdx of [0, 1]) {
-              try {
-                const embed = await getPlayerUrlWithRetry(
-                  slug,
-                  oneEpId,
-                  serverIdx,
-                );
-                const resolved = await resolveEmbed(embed);
-                return { oneEpId, serverIdx, resolved };
-              } catch (error) {
-                lastError = error;
-                console.error(
-                  `stream ${slug} ep ${oneEpId} server ${serverIdx}:`,
-                  error.message,
-                );
+          // Only the main player is shown. The HD endpoint is still tried as
+          // a fallback when the main one fails, so episodes that exist only
+          // there can still play.
+          const settled = await Promise.allSettled(
+            orderedEpIds.map(async (oneEpId) => {
+              let lastError;
+              for (const serverIdx of [0, 1]) {
+                try {
+                  const embed = await getPlayerUrlWithRetry(
+                    slug,
+                    oneEpId,
+                    serverIdx,
+                  );
+                  const resolved = await resolveEmbed(embed);
+                  return { oneEpId, serverIdx, resolved };
+                } catch (error) {
+                  lastError = error;
+                  console.error(
+                    `stream ${slug} ep ${oneEpId} server ${serverIdx}:`,
+                    error.message,
+                  );
+                }
               }
+              throw lastError || new Error("player not available");
+            }),
+          );
+
+          const result = [];
+          settled.forEach((outcome) => {
+            if (outcome.status === "rejected") return;
+
+            const { oneEpId, serverIdx, resolved } = outcome.value;
+            const proxyUrl = `${self}/proxy.m3u8?u=${b64e(
+              resolved.playlistUrl,
+            )}&r=${b64e(resolved.referer)}`;
+
+            const quality = String(resolved.quality || "")
+              .split(",")[0]
+              .trim();
+
+            const titleParts = [];
+            if (showVersion) {
+              titleParts.push(page.epLabels?.[oneEpId] || "เวอร์ชันอื่น");
             }
-            throw lastError || new Error("player not available");
-          }),
-        );
+            titleParts.push(serverIdx === 0 ? "ตัวเล่นหลัก" : "HD");
+            if (quality) titleParts.push(`${quality}p`);
 
-        const result = [];
-        settled.forEach((outcome) => {
-          if (outcome.status === "rejected") return;
-
-          const { oneEpId, serverIdx, resolved } = outcome.value;
-          const proxyUrl = `${self}/proxy.m3u8?u=${b64e(
-            resolved.playlistUrl,
-          )}&r=${b64e(resolved.referer)}`;
-
-          const quality = String(resolved.quality || "")
-            .split(",")[0]
-            .trim();
-
-          const titleParts = [];
-          if (showVersion) {
-            titleParts.push(page.epLabels?.[oneEpId] || "เวอร์ชันอื่น");
-          }
-          titleParts.push(serverIdx === 0 ? "ตัวเล่นหลัก" : "HD");
-          if (quality) titleParts.push(`${quality}p`);
-
-          result.push({
-            name: "WOW-Drama",
-            title: titleParts.join(" • "),
-            url: proxyUrl,
-            behaviorHints: { notWebReady: false },
+            result.push({
+              name: "WOW-Drama",
+              title: titleParts.join(" • "),
+              url: proxyUrl,
+              behaviorHints: { notWebReady: false },
+            });
           });
-        });
 
-        return result;
+          return result;
+        },
       },
     );
 
+    res.set("Cache-Control", "public, max-age=30");
     res.json({ streams });
   } catch (error) {
     console.error("stream error:", error.message);
@@ -396,8 +400,44 @@ app.get("/", (req, res) => {
 </body></html>`);
 });
 
+let warming = false;
+
+// Fetch the first page of every catalog so the first Nuvio request is
+// instant. After that the same loop refreshes entries before they expire.
+async function warmCatalogs() {
+  if (warming) return;
+  warming = true;
+  try {
+    const queue = Object.keys(CATALOGS);
+    const worker = async () => {
+      while (queue.length) {
+        const catalogId = queue.shift();
+        const key = catalogKey(catalogId, 0, "");
+        try {
+          if (cache.has(key)) cache.revalidate(key);
+          else await getCatalog(catalogId, 0, "");
+        } catch (error) {
+          console.error(`warm ${catalogId}:`, error.message);
+        }
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    console.log(`catalog cache ready (${cache.size()} entries)`);
+  } finally {
+    warming = false;
+  }
+}
+
 app.listen(PORT, () => {
   console.log(
     `WOW-Drama addon listening on http://localhost:${PORT}/manifest.json`,
   );
+
+  warmCatalogs().catch((error) =>
+    console.error("catalog warmup error:", error.message),
+  );
+
+  if (WARM_INTERVAL_MS > 0) {
+    setInterval(warmCatalogs, WARM_INTERVAL_MS).unref();
+  }
 });

@@ -27,6 +27,8 @@ playlists and segments with the headers required by the upstream CDN.
 - **Segment normalization** — removes the PNG header from MPEG-TS segments,
   while passing through fMP4, keys, and other binary files unchanged
 - **Range support** — forwards `Range` requests and mirrors `206` responses
+- **Fast catalogs** — stale-while-revalidate cache with a background warmer,
+  so slow upstream pages never leave a catalog empty
 - **Bounded cache** — in-memory LRU cache with TTL and a configurable limit
 - **Docker ready**
 
@@ -106,6 +108,10 @@ Copy `.env.example` to `.env`; the file is loaded automatically by `dotenv`.
 | `PUBLIC_URL` | Derived from the request | Public base URL, e.g. `https://addon.example.com`. Set this when behind a reverse proxy. |
 | `PROXY_SEGMENTS` | Off | Set to `1` to proxy every media segment. Uses more bandwidth but helps players that cannot skip the PNG header. |
 | `CACHE_MAX` | `500` | Maximum number of in-memory cache entries. Expired and least-recently-used entries are evicted. |
+| `UPSTREAM_TIMEOUT_MS` | `45000` | Timeout per upstream request. The site can take 20-30s to generate a page. |
+| `CACHE_TTL_MS` | `600000` | How long catalog/meta data stays fresh (10 minutes). |
+| `CACHE_STALE_MS` | `604800000` | How long stale data may be served while refreshing (7 days). |
+| `WARM_INTERVAL_MS` | `300000` | How often catalogs are prewarmed/refreshed in the background. `0` disables it. |
 | `UA` | Chrome user agent | User-Agent sent to the upstream site |
 
 ## Docker
@@ -187,6 +193,25 @@ BASE=http://192.168.1.10:3000 node test/smoke.mjs
 
 The smoke test talks to the live upstream site, so it needs network access and
 may fail if `wow-drama.com` changes its HTML or player API.
+
+## Why is the first load slow?
+
+`wow-drama.com` is served through Cloudflare with `cache-control: no-cache`
+and `cf-cache-status: DYNAMIC`, so every HTML request goes to the origin and
+can take anywhere from 0.5s to 25s. When Nuvio loads five catalogs at once,
+some of those requests used to time out and the categories looked incomplete.
+
+The addon now handles this on its side:
+
+- catalogs are prewarmed on startup and refreshed every 5 minutes
+- a stale-while-revalidate cache answers instantly with the last good data
+  while a fresh copy is fetched in the background
+- upstream requests use a 45s timeout and retry once on network errors
+
+The very first request after a cold start can still be slow; after the
+background warm-up finishes, catalog and metadata requests are instant.
+This is a workaround for the upstream site, not something the addon can fix
+on the origin.
 
 ## Notes and limitations
 

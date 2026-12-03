@@ -26,6 +26,8 @@ playlist/segment พร้อมใส่ header ที่ CDN ต้นทา�
 - **ปรับ segment อัตโนมัติ** — ตัด header PNG ออกจาก MPEG-TS
   แต่ส่ง fMP4, key และไฟล์ไบนารีอื่นผ่านไปโดยไม่ตัดข้อมูล
 - **รองรับ Range** — ส่งต่อ `Range` และคืน `206` พร้อม `Content-Range`
+- **Catalog เร็ว** — cache แบบ stale-while-revalidate พร้อม prewarm
+  เบื้องหลัง หน้าเว็บต้นทางช้าแค่ไหนหมวดหมู่ก็ไม่หาย
 - **Cache แบบจำกัดขนาด** — LRU + TTL และกำหนดจำนวน entry สูงสุดได้
 - **พร้อมใช้กับ Docker**
 
@@ -107,6 +109,10 @@ addon จะเริ่มที่ `http://localhost:3000`
 | `PUBLIC_URL` | มาจาก request | URL สาธารณะ เช่น `https://addon.example.com` ควรตั้งเมื่ออยู่หลัง reverse proxy |
 | `PROXY_SEGMENTS` | ปิด | ตั้งเป็น `1` เพื่อ proxy ทุก segment เปลือง bandwidth มากขึ้น แต่ช่วย player ที่ข้าม header PNG ไม่ได้ |
 | `CACHE_MAX` | `500` | จำนวน cache entry สูงสุดในหน่วยความจำ entry ที่หมดอายุหรือถูกใช้น้อยสุดจะถูกไล่ออก |
+| `UPSTREAM_TIMEOUT_MS` | `45000` | เวลารอเว็บต้นทางสูงสุดต่อคำขอ เพราะเว็บใช้เวลาสร้างหน้าได้ 20-30 วินาที |
+| `CACHE_TTL_MS` | `600000` | อายุข้อมูล catalog/meta ที่ถือว่า fresh (10 นาที) |
+| `CACHE_STALE_MS` | `604800000` | ระยะเวลาที่เสิร์ฟข้อมูลเก่าระหว่าง refresh (7 วัน) |
+| `WARM_INTERVAL_MS` | `300000` | รอบ prewarm/refresh catalog เบื้องหลัง `0` = ปิด |
 | `UA` | Chrome UA | User-Agent ที่ใช้ยิงเว็บต้นทาง |
 
 ## Docker
@@ -187,6 +193,24 @@ BASE=http://192.168.1.10:3000 node test/smoke.mjs
 
 smoke test นี้เรียกเว็บต้นทางจริง จึงต้องมีอินเทอร์เน็ต
 และอาจพังได้ถ้า `wow-drama.com` เปลี่ยน HTML หรือ player API
+
+## ทำไมโหลดครั้งแรกช้า?
+
+`wow-drama.com` ถูกให้บริการผ่าน Cloudflare ด้วย `cache-control: no-cache`
+และ `cf-cache-status: DYNAMIC` ทุกคำขอ HTML จึงวิ่งไปที่ origin ตรง ๆ
+และใช้เวลาตั้งแต่ 0.5 วินาทีไปจนถึง 25 วินาที เมื่อ Nuvio โหลด 5 หมวดพร้อมกัน
+บางคำขอจึง timeout และหมวดหมู่ดูเหมือนมาไม่ครบ
+
+addon แก้ฝั่งเราแบบนี้:
+
+- prewarm catalog ตอนเริ่มทำงาน และ refresh ทุก 5 นาที
+- cache แบบ stale-while-revalidate ตอบข้อมูลล่าสุดทันที
+  แล้วค่อยไปดึงข้อมูลใหม่เบื้องหลัง
+- คำขอไปเว็บต้นทาง timeout 45 วินาที และ retry หนึ่งครั้งเมื่อเน็ตสะดุด
+
+คำขอแรกหลังเพิ่งเริ่มระบบอาจยังช้าอยู่ แต่เมื่อ prewarm เบื้องหลังเสร็จ
+catalog และ metadata จะตอบทันที นี่เป็นการชดเชยความช้าของเว็บต้นทาง
+ซึ่ง addon ไปแก้ที่ต้นทางไม่ได้
 
 ## หมายเหตุ / ข้อจำกัด
 
