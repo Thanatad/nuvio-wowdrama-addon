@@ -1,0 +1,20 @@
+[Unit]
+Description=Nuvio WOW-Drama Addon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kali
+WorkingDirectory=/home/kali/Documents/nuvio-wowdrama-addon
+Environment=NODE_ENV=production
+Environment=PORT=3100
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=5
+# The parsed catalog/series cache lives in memory. Keep enough headroom so
+# the kernel does not OOM-kill the process and wipe the warm cache.
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

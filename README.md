@@ -135,6 +135,23 @@ addon.example.com {
 Set `PUBLIC_URL` to the real public URL. Playlist and segment proxy URLs are
 built from this value.
 
+## Run as a systemd service (Linux)
+
+A sample unit is included at
+[`deploy/wow-drama.service`](deploy/wow-drama.service). Edit `User` and
+`WorkingDirectory` for your machine, then:
+
+```bash
+sudo cp deploy/wow-drama.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now wow-drama
+sudo journalctl -u wow-drama -f
+```
+
+The unit allows 512 MB of memory, which is enough for the in-memory catalog
+cache. If the process is killed for running out of memory, the cache is lost
+and the first requests after the restart are slow again.
+
 ## API endpoints
 
 | Endpoint | Purpose |
@@ -171,7 +188,11 @@ nuvio-wowdrama-addon/
 │  ├─ hls.js              # playlist and URI-attribute rewriting
 │  ├─ segment.js          # TS/PNG/fMP4/key normalization
 │  └─ ids.js              # slug ↔ addon ID (base64url)
-├─ test/smoke.mjs         # end-to-end smoke test
+├─ test/
+│  ├─ smoke.mjs           # end-to-end smoke test
+│  └─ cache.test.mjs      # cache unit tests
+├─ deploy/
+│  └─ wow-drama.service   # sample systemd unit
 ├─ Dockerfile
 ├─ .env.example
 └─ package.json

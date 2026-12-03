@@ -385,7 +385,13 @@ app.get("/segment", async (req, res) => {
   }
 });
 
-app.get("/health", (req, res) => res.json({ ok: true }));
+app.get("/health", (req, res) =>
+  res.json({
+    ok: true,
+    uptime: Math.round(process.uptime()),
+    cache: cache.size(),
+  }),
+);
 
 app.get("/", (req, res) => {
   const self = baseUrl(req);

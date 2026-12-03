@@ -136,6 +136,22 @@ addon.example.com {
 แนะนำให้ตั้ง `PUBLIC_URL` เป็นโดเมนจริง เพราะ URL ของ playlist และ segment
 proxy ถูกสร้างจากค่านี้
 
+## รันเป็น systemd service (Linux)
+
+มีตัวอย่าง unit อยู่ใน [`deploy/wow-drama.service`](deploy/wow-drama.service)
+แก้ `User` และ `WorkingDirectory` ให้ตรงกับเครื่องของคุณ แล้วรัน:
+
+```bash
+sudo cp deploy/wow-drama.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now wow-drama
+sudo journalctl -u wow-drama -f
+```
+
+unit นี้จำกัดหน่วยความจำไว้ 512 MB ซึ่งเพียงพอสำหรับ cache ของ catalog
+ถ้าโปรเซสถูกฆ่าเพราะหน่วยความจำเต็ม cache จะหายไป
+และคำขอแรกหลังรีสตาร์ทจะช้าอีกครั้ง
+
 ## API endpoints
 
 | Endpoint | ใช้ทำอะไร |
@@ -171,7 +187,11 @@ nuvio-wowdrama-addon/
 │  ├─ hls.js              # rewrite playlist และ URI ใน tag
 │  ├─ segment.js          # ปรับ TS/PNG/fMP4/key
 │  └─ ids.js              # แปลง slug ↔ addon ID (base64url)
-├─ test/smoke.mjs         # smoke test แบบ end-to-end
+├─ test/
+│  ├─ smoke.mjs           # smoke test แบบ end-to-end
+│  └─ cache.test.mjs      # unit test ของ cache
+├─ deploy/
+│  └─ wow-drama.service   # ตัวอย่าง systemd unit
 ├─ Dockerfile
 ├─ .env.example
 └─ package.json
