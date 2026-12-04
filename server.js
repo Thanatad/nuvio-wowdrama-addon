@@ -32,6 +32,10 @@ function envMs(name, fallback) {
     : fallback;
 }
 
+function envInt(name, fallback) {
+  return envMs(name, fallback);
+}
+
 const parsedCacheMax = Number(process.env.CACHE_MAX || 500);
 const CACHE_MAX =
   Number.isFinite(parsedCacheMax) && parsedCacheMax > 0
@@ -48,7 +52,83 @@ const WARM_INTERVAL_MS = envMs("WARM_INTERVAL_MS", 5 * 60 * 1000);
 const STREAM_TTL_MS = 60 * 1000;
 const STREAM_STALE_MS = 5 * 60 * 1000;
 
+const RATE_LIMIT_WINDOW_MS = envMs("RATE_LIMIT_WINDOW_MS", 60_000);
+const RATE_LIMIT_MAX = envInt("RATE_LIMIT_MAX", 120);
+const PROXY_RATE_LIMIT_MAX = envInt("PROXY_RATE_LIMIT_MAX", 600);
+const MAX_SEARCH_LENGTH = 100;
+const MAX_ID_LENGTH = 500;
+const MAX_SLUG_LENGTH = 200;
+const MAX_EP_IDS = 10;
+
 const cache = createCache({ max: CACHE_MAX });
+
+// Small in-memory fixed-window limiter. Keeps the addon from being used as a
+// free proxy without pulling in another dependency.
+function createRateLimiter({ windowMs, max }) {
+  if (!(windowMs > 0) || !(max > 0)) return (req, res, next) => next();
+
+  const buckets = new Map();
+  let lastPrune = Date.now();
+
+  return (req, res, next) => {
+    const now = Date.now();
+
+    if (now - lastPrune >= windowMs) {
+      for (const [key, bucket] of buckets) {
+        if (bucket.resetAt <= now) buckets.delete(key);
+      }
+      // Bound memory even if many addresses hit the addon.
+      const overflow = buckets.size - 10_000;
+      if (overflow > 0) {
+        let removed = 0;
+        for (const key of buckets.keys()) {
+          if (removed >= overflow) break;
+          buckets.delete(key);
+          removed += 1;
+        }
+      }
+      lastPrune = now;
+    }
+
+    const key = req.ip || req.socket?.remoteAddress || "unknown";
+    let bucket = buckets.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + windowMs };
+      buckets.set(key, bucket);
+    }
+    bucket.count += 1;
+
+    res.set("RateLimit-Limit", String(max));
+    res.set("RateLimit-Remaining", String(Math.max(0, max - bucket.count)));
+    res.set("RateLimit-Reset", String(Math.ceil(bucket.resetAt / 1000)));
+
+    if (bucket.count > max) {
+      const retryAfter = Math.max(
+        1,
+        Math.ceil((bucket.resetAt - now) / 1000),
+      );
+      res.set("Retry-After", String(retryAfter));
+      return res.status(429).json({ error: "too many requests" });
+    }
+
+    next();
+  };
+}
+
+const globalLimiter = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: RATE_LIMIT_MAX,
+});
+const proxyLimiter = createRateLimiter({
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: PROXY_RATE_LIMIT_MAX,
+});
+
+app.use((req, res, next) => {
+  const isProxyRoute = req.path === "/segment" || req.path === "/proxy.m3u8";
+  const limiter = isProxyRoute ? proxyLimiter : globalLimiter;
+  return limiter(req, res, next);
+});
 
 const catalogKey = (catalogId, skip, search) =>
   `catalog:${catalogId}:${skip}:${search}`;
@@ -87,20 +167,42 @@ function isAllowed(raw) {
 }
 
 function parseExtra(extra) {
-  const out = {};
+  // Null prototype avoids prototype pollution from user-supplied keys.
+  const out = Object.create(null);
   if (!extra) return out;
-  for (const pair of String(extra).split("&")) {
-    if (!pair) continue;
-    const index = pair.indexOf("=");
-    const key = index === -1 ? pair : pair.slice(0, index);
-    const value = index === -1 ? "" : pair.slice(index + 1);
-    try {
-      out[decodeURIComponent(key)] = decodeURIComponent(value);
-    } catch {
-      out[key] = value;
-    }
+  // URLSearchParams decodes `+` as a space and malformed escapes safely.
+  for (const [key, value] of new URLSearchParams(String(extra))) {
+    out[key] = value;
   }
   return out;
+}
+
+const ALLOWED_SKIPS = new Set(
+  (manifest.catalogs[0]?.extra?.find((entry) => entry.name === "skip")
+    ?.options || [])
+    .map((value) => Number(value))
+    .filter((value) => Number.isFinite(value)),
+);
+
+function isValidCatalogId(catalogId) {
+  return Object.hasOwn(CATALOGS, catalogId);
+}
+
+function isSafeSlug(slug) {
+  return (
+    typeof slug === "string" &&
+    slug.length > 0 &&
+    slug.length <= MAX_SLUG_LENGTH &&
+    !/[\s/\\?#]/.test(slug) &&
+    !slug.includes("..")
+  );
+}
+
+function isValidSearch(search) {
+  return (
+    search.length <= MAX_SEARCH_LENGTH &&
+    !/[\u0000-\u001f\u007f]/.test(search)
+  );
 }
 
 function getSeries(slug) {
@@ -138,13 +240,16 @@ async function catalogHandler(req, res) {
   try {
     if (req.params.type !== "series") return res.json({ metas: [] });
 
-    const extra = parseExtra(req.params.extra);
-    const skip = Math.max(
-      0,
-      parseInt(extra.skip ?? req.query.skip ?? "0", 10) || 0,
-    );
-    const search = String(extra.search ?? req.query.search ?? "").trim();
     const catalogId = req.params.id;
+    if (!isValidCatalogId(catalogId)) return res.json({ metas: [] });
+
+    const extra = parseExtra(req.params.extra);
+    const parsedSkip = parseInt(extra.skip ?? req.query.skip ?? "0", 10);
+    const skip = Number.isFinite(parsedSkip) ? parsedSkip : 0;
+    if (!ALLOWED_SKIPS.has(skip)) return res.json({ metas: [] });
+
+    const search = String(extra.search ?? req.query.search ?? "").trim();
+    if (!isValidSearch(search)) return res.json({ metas: [] });
 
     const metas = await getCatalog(catalogId, skip, search);
 
@@ -162,8 +267,14 @@ app.get("/catalog/:type/:id/:extra.json", catalogHandler);
 async function metaHandler(req, res) {
   try {
     const id = req.params.id;
+    if (!id || id.length > MAX_ID_LENGTH) {
+      return res.status(404).json({ meta: null });
+    }
+
     const slug = idToSlug(id);
-    if (!slug) return res.status(404).json({ meta: null });
+    if (!slug || !isSafeSlug(slug)) {
+      return res.status(404).json({ meta: null });
+    }
 
     const page = await getSeries(slug);
     res.set("Cache-Control", "public, max-age=300");
@@ -188,12 +299,22 @@ function versionRank(label) {
 async function streamHandler(req, res) {
   try {
     const id = req.params.id;
+    if (!id || id.length > MAX_ID_LENGTH) return res.json({ streams: [] });
+
     const parsed = splitVideoId(id);
-    if (!parsed) return res.json({ streams: [] });
+    if (!parsed || !isSafeSlug(parsed.slug)) {
+      return res.json({ streams: [] });
+    }
 
     const { slug, epId } = parsed;
     const epIds = [...new Set(String(epId).split(",").filter(Boolean))];
-    if (!epIds.length) return res.json({ streams: [] });
+    if (
+      !epIds.length ||
+      epIds.length > MAX_EP_IDS ||
+      !epIds.every((oneEpId) => /^[A-Za-z0-9_-]{1,100}$/.test(oneEpId))
+    ) {
+      return res.json({ streams: [] });
+    }
 
     // A merged video id contains one ep id per audio/subtitle version.
     // Show the version name in the stream title only when there is more
@@ -307,6 +428,9 @@ app.get("/proxy.m3u8", async (req, res) => {
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-origin",
       },
+      // Never follow a redirect to a host outside the allowlist.
+      redirect: "manual",
+      validateRedirect: isAllowed,
     });
 
     if (!upstream.ok) {
@@ -351,7 +475,12 @@ app.get("/segment", async (req, res) => {
     };
     if (req.headers.range) headers.Range = req.headers.range;
 
-    const upstream = await request(upstreamUrl, { headers });
+    const upstream = await request(upstreamUrl, {
+      headers,
+      // Never follow a redirect to a host outside the allowlist.
+      redirect: "manual",
+      validateRedirect: isAllowed,
+    });
 
     if (!upstream.ok && upstream.status !== 206) {
       return res.status(upstream.status).send(`upstream ${upstream.status}`);
@@ -406,22 +535,35 @@ app.get("/", (req, res) => {
 </body></html>`);
 });
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 let warming = false;
 
 // Fetch the first page of every catalog so the first Nuvio request is
-// instant. After that the same loop refreshes entries before they expire.
+// instant. After that the same loop refreshes entries shortly before they
+// expire instead of on every timer tick, with a little jitter so the
+// requests do not all hit the origin at the same moment.
 async function warmCatalogs() {
   if (warming) return;
   warming = true;
   try {
     const queue = Object.keys(CATALOGS);
+    const refreshBeforeMs = Math.floor(WARM_INTERVAL_MS / 2);
+    const jitterMs = Math.min(1_000, Math.floor(WARM_INTERVAL_MS / 10));
     const worker = async () => {
       while (queue.length) {
         const catalogId = queue.shift();
         const key = catalogKey(catalogId, 0, "");
         try {
-          if (cache.has(key)) cache.revalidate(key);
-          else await getCatalog(catalogId, 0, "");
+          if (cache.has(key)) {
+            if (jitterMs > 0) await sleep(Math.random() * jitterMs);
+            const result = await cache.revalidate(key, { refreshBeforeMs });
+            if (result && !result.ok) {
+              console.error(`warm ${catalogId}:`, result.error?.message);
+            }
+          } else {
+            await getCatalog(catalogId, 0, "");
+          }
         } catch (error) {
           console.error(`warm ${catalogId}:`, error.message);
         }
@@ -433,6 +575,18 @@ async function warmCatalogs() {
     warming = false;
   }
 }
+
+// Log stray promise rejections instead of letting Node kill the process
+// silently. Unexpected synchronous exceptions are still fatal, but at least
+// they are recorded with a stack before exit.
+process.on("unhandledRejection", (reason) => {
+  console.error("unhandled rejection:", reason);
+});
+
+process.on("uncaughtException", (error) => {
+  console.error("uncaught exception:", error);
+  process.exit(1);
+});
 
 app.listen(PORT, () => {
   console.log(

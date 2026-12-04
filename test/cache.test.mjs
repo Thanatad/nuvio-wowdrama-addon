@@ -123,3 +123,73 @@ test("serveStaleOnError=false rejects instead of returning expired data", async 
     /boom/,
   );
 });
+
+test("failed background refresh does not become an unhandled rejection", async () => {
+  const cache = createCache();
+  await cache.get("k", {
+    ttl: 20,
+    staleTtl: 5_000,
+    serveStaleOnError: false,
+    loader: async () => "old",
+  });
+  await sleep(30);
+
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const value = await cache.get("k", {
+      ttl: 20,
+      staleTtl: 5_000,
+      serveStaleOnError: false,
+      loader: async () => {
+        throw new Error("bg boom");
+      },
+    });
+    assert.equal(value, "old");
+    await sleep(20);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+
+  assert.equal(unhandled.length, 0);
+});
+
+test("revalidate skips entries that are still fresh", async () => {
+  const cache = createCache();
+  let calls = 0;
+  const loader = async () => {
+    calls += 1;
+    return "value";
+  };
+
+  await cache.get("k", { ttl: 1_000, loader });
+  const result = await cache.revalidate("k");
+
+  assert.deepEqual(result, { ok: true, skipped: true });
+  assert.equal(calls, 1);
+});
+
+test("revalidate reports refresh errors instead of rejecting", async () => {
+  const cache = createCache();
+  await cache.get("k", {
+    ttl: 200,
+    staleTtl: 0,
+    serveStaleOnError: false,
+    loader: async () => "old",
+  });
+  // Refresh the stored loader while the entry is still fresh.
+  await cache.get("k", {
+    ttl: 200,
+    staleTtl: 0,
+    serveStaleOnError: false,
+    loader: async () => {
+      throw new Error("boom");
+    },
+  });
+  await sleep(250);
+
+  const result = await cache.revalidate("k");
+  assert.equal(result.ok, false);
+  assert.match(result.error.message, /boom/);
+});
