@@ -48,3 +48,24 @@ test("episode versions are paired by episode number, not index", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test("episode videos carry a thumbnail for Nuvio TV cards", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(FIXTURE, {
+      status: 200,
+      headers: { "content-type": "text/html" },
+    });
+
+  try {
+    const page = await seriesPage("test-drama");
+
+    assert.equal(page.meta.poster, "https://example.com/poster.jpg");
+    assert.ok(page.meta.videos.length > 0);
+    for (const video of page.meta.videos) {
+      assert.equal(video.thumbnail, page.meta.poster);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
